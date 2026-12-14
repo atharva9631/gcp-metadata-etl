@@ -1,0 +1,127 @@
+# =============================================================================
+# metadata/tables.yml — the single source of truth for the entire pipeline.
+#
+# Everything downstream is generated from this file:
+#   * Airflow DAGs            -> `python -m src.etl.dag_generator`
+#   * BigQuery DDL           -> `python -m src.etl.bq_schema`
+#   * validation rules        -> run automatically by the pipeline + CI
+#
+# To onboard a new source table you ONLY edit this file:
+#   1. add a `sources` entry (point it at a CSV in data/ or a free API)
+#   2. add any `checks` you want enforced
+#   3. re-run `make dags` — a brand new DAG + DDL appears, no code touched
+#
+# This mirrors "metadata-driven DAG generation" from production work:
+# one metadata row in = one pipeline out.
+# =============================================================================
+version: 1
+
+# ---------------------------------------------------------------------------
+# Sources
+#   type:      "file" (CSV in data/) or "api" (free public JSON API, no key)
+#   scd_type:  1 = latest wins, 2 = full history (version/valid_from/valid_to/is_active)
+#   clean:     optional cleansing recipe applied in the Silver layer
+# ---------------------------------------------------------------------------
+sources:
+  - name: customers
+    type: file
+    path: data/customers.csv
+    scd_type: 2
+    primary_key: cust_id
+    silver_table: customers_scd2
+    # chronological snapshots; the last one is the "current" state.
+    # Changing a customer between snapshots opens a new version in the SCD-2 table.
+    # NOTE: first snapshot is backdated to 2026-09-01 so every order in the
+    # demo falls inside some customer version window (the temporal join in
+    # Gold finds an active version for every order_date).
+    snapshots:
+      - {path: data/customers.csv,    as_of: "2026-09-01"}
+      - {path: data/customers_v2.csv,  as_of: "2026-12-01"}
+
+  - name: products
+    type: file
+    path: data/products.csv
+    silver_table: products
+    clean:
+      numeric_columns: [unit_price]
+      min_values: {unit_price: 0}
+
+  - name: orders
+    type: file
+    path: data/orders.csv
+    silver_table: orders_clean
+    clean:
+      primary_key: order_id
+      date_columns: [order_date]
+      numeric_columns: [quantity, unit_price]
+      int_columns: [quantity]
+      min_values: {quantity: 1}          # negative/zero quantities are rejected
+      status_column: status              # normalised: trim + upper
+      references:                        # referential integrity, checked in Silver
+        - {name: products,  source: products,  column: product_id, key: product_id}
+        - {name: customers, source: customers, column: cust_id,    key: cust_id}
+      computed:
+        - {name: extended_amount, expr: "quantity * unit_price", round: 2}
+
+  # ------------------------------------------------------------------
+  # Free live API source (NASA Exoplanet Archive — no API key).
+  # Disabled by default so the offline demo is deterministic; flip
+  # `enabled: true` and it joins the pipeline like any other source.
+  # ------------------------------------------------------------------
+  - name: exoplanets
+    type: api
+    api_url: https://exoplanets.nasa.gov/webapi/exoplanets.json
+    api_key_field: exoplanets
+    enabled: false
+    silver_table: exoplanets_clean
+
+# ---------------------------------------------------------------------------
+# Gold (reporting-ready) aggregations
+# ---------------------------------------------------------------------------
+golds:
+  - name: revenue_by_country_month
+    kind: temporal_revenue            # joins orders to the SCD-2 customer version
+    inputs: [orders_clean, customers_scd2]   # active on each order date
+    config:
+      order_table: orders_clean
+      customer_table: customers_scd2
+      revenue_column: extended_amount
+      status_whitelist: [SHIPPED, DELIVERED]
+
+  - name: orders_by_category
+    kind: category_summary
+    inputs: [orders_clean, products]
+    config:
+      order_table: orders_clean
+      category_table: products
+      revenue_column: extended_amount
+      status_whitelist: [SHIPPED, DELIVERED]
+
+# ---------------------------------------------------------------------------
+# Automated data validation (the "failure detection" stage).
+# Every check below runs in the pipeline AND in CI; a hard failure
+# makes the run (and the release) fail.
+# ---------------------------------------------------------------------------
+checks:
+  products:
+    - {type: row_count_positive}
+    - {type: no_nulls, columns: [product_id]}
+
+  customers_scd2:
+    - {type: scd2_integrity, column: cust_id}   # one active version per key, unbroken chains
+    - {type: no_nulls, columns: [cust_id]}
+
+  orders_clean:
+    - {type: no_nulls, columns: [order_id, cust_id, product_id, status, order_date, quantity, unit_price]}
+    - {type: value_range, column: quantity, min: 1}
+    - {type: value_range, column: extended_amount, min: 0}
+    - {type: referential_integrity, column: product_id, against: products,       against_column: product_id}
+    - {type: referential_integrity, column: cust_id,    against: customers_scd2, against_column: cust_id}
+
+  revenue_by_country_month:
+    - {type: row_count_positive}
+    - {type: value_range, column: revenue, min: 0}
+
+  orders_by_category:
+    - {type: row_count_positive}
+    - {type: value_range, column: revenue, min: 0}

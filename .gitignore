@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime state written by staged DAG-task runs (regenerated on the fly)
+out/
+
+# Local tooling / secrets
+.env
+.idea/
+.vscode/
+.DS_Store
