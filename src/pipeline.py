@@ -14,8 +14,10 @@ Run the demo from the repo root:
 
 from __future__ import annotations
 
+import ast
 import csv
 import json
+import operator
 import os
 import re
 from dataclasses import dataclass, field
@@ -26,6 +28,15 @@ from .metadata import Metadata, Source
 
 OPEN_END = "9999-12-31"
 DEFAULT_STATUS_WHITELIST = ["SHIPPED", "DELIVERED"]
+
+# Safe arithmetic operators for computed-column evaluation.
+_SAFE_BINOPS: Dict[type, Any] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.USub: operator.neg,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +116,16 @@ def _prev_day(iso_date: str) -> str:
     return (date.fromisoformat(iso_date) - timedelta(days=1)).isoformat()
 
 
+def _next_day(iso_date: str) -> str:
+    """Return the day after iso_date, handling OPEN_END sentinel."""
+    try:
+        if iso_date == OPEN_END:
+            return OPEN_END
+        return (date.fromisoformat(iso_date) + timedelta(days=1)).isoformat()
+    except (ValueError, TypeError):
+        return iso_date
+
+
 # ---------------------------------------------------------------------------
 # Bronze: load raw sources into the warehouse
 # ---------------------------------------------------------------------------
@@ -115,7 +136,6 @@ def load_bronze(meta: Metadata, wh: Warehouse, base_dir: str = ".") -> List[Dict
     Returns a list of load manifests (one per source) mirroring what a GCS
     load step would record.
     """
-    import os
     manifests: List[Dict[str, Any]] = []
     for src in meta.active_files():
         path = src.path
@@ -201,7 +221,6 @@ def build_scd2(source: Source, meta: Metadata, wh: Warehouse, base_dir: str = ".
 
 
 def _snapshot_rows(source: Source, base_dir: str, as_of: str) -> List[Dict[str, Any]]:
-    import os
     for snap in source.snapshots:
         if snap.get("as_of") == as_of:
             path = snap.get("path") or source.path
@@ -215,7 +234,6 @@ def _snapshot_rows(source: Source, base_dir: str, as_of: str) -> List[Dict[str, 
 
 
 def _snapshot_attr_cols(source: Source, meta: Metadata, base_dir: str) -> List[str]:
-    import os
     cols: List[str] = []
     for snap in source.snapshots:
         path = snap.get("path") or source.path
@@ -248,7 +266,6 @@ def clean_source(source: Source, meta: Metadata, wh: Warehouse) -> None:
         for col, minimum in mins.items():
             v = _as_float(nr.get(col))
             if v < _as_float(minimum):
-                # bad row: drop it and note it (mirrors a quality gate)
                 nr["_rejected"] = True
         for comp in clean.get("computed", []) or []:
             name = comp.get("name")
@@ -261,22 +278,40 @@ def clean_source(source: Source, meta: Metadata, wh: Warehouse) -> None:
     wh.put(source.silver_table, rows)
 
 
+def _eval_ast(node: ast.AST, row: Dict[str, Any]) -> float:
+    """Recursively evaluate a restricted arithmetic AST node."""
+    if isinstance(node, ast.Expression):
+        return _eval_ast(node.body, row)
+    if isinstance(node, ast.BinOp):
+        op_fn = _SAFE_BINOPS.get(type(node.op))
+        if op_fn is None:
+            raise ValueError(f"unsupported operator: {type(node.op).__name__}")
+        return op_fn(_eval_ast(node.left, row), _eval_ast(node.right, row))
+    if isinstance(node, ast.UnaryOp):
+        op_fn = _SAFE_BINOPS.get(type(node.op))
+        if op_fn is None:
+            raise ValueError(f"unsupported unary operator: {type(node.op).__name__}")
+        return op_fn(_eval_ast(node.operand, row))
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if isinstance(node, ast.Name):
+        return _as_float(row.get(node.id, 0.0))
+    raise ValueError(f"unsupported expression node: {type(node).__name__}")
+
+
 def _eval_computed(expr: str, row: Dict[str, Any], rnd: Optional[float]) -> Any:
     """Evaluate a restricted arithmetic expression over row columns.
 
-    Only `+ - * / ( ) digits . column_names _` are allowed; the expression is
-    substituted with the row's values, then evaluated in a blank namespace so
-    there is no access to builtins.
+    Uses Python's ast module to parse and walk the expression tree, allowing
+    only numeric constants, column names, + - * / and unary minus. This is
+    safer than regex + eval: the AST guarantees no code execution regardless
+    of input shape.
     """
-    substituted = re.sub(
-        r"([A-Za-z_][A-Za-z0-9_]*)",
-        lambda m: str(_as_float(row.get(m.group(1), 0.0))) if m.group(1) in row else "0",
-        expr,
-    )
-    allowed = re.fullmatch(r"[0-9.+\-*/() ]+", substituted)
-    if not allowed:
-        raise ValueError(f"unsafe computed expression: {expr!r}")
-    value = eval(substituted, {"__builtins__": {}}, {})  # noqa: S307 - restricted above
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"invalid computed expression {expr!r}: {exc}") from exc
+    value = _eval_ast(tree, row)
     if rnd is not None:
         value = round(value, int(rnd))
     return value
@@ -412,12 +447,14 @@ def _run_single_check(table, chk, rows, ref_rows, wh) -> CheckResult:
         cols = chk.get("columns", [])
         bad = 0
         examples: List[str] = []
+        first_col = cols[0] if cols else None
         for r in rows:
             missing = [c for c in cols if r.get(c) in (None, "")]
             if missing:
                 bad += 1
                 if len(examples) < 3:
-                    examples.append(f"row {r.get('order_id') or r.get(chk.get('columns',[None])[0]) or '?'} missing {missing}")
+                    row_id = r.get("order_id") or (r.get(first_col) if first_col else "?")
+                    examples.append(f"row {row_id} missing {missing}")
         return CheckResult(table, chk, bad == 0,
                            "no nulls" if bad == 0 else f"{bad} row(s) with nulls in {cols}; e.g. {examples}")
     if t == "value_range":
@@ -460,15 +497,6 @@ def _run_single_check(table, chk, rows, ref_rows, wh) -> CheckResult:
         return CheckResult(table, chk, not problems,
                            "SCD-2 chains intact" if not problems else "; ".join(problems[:5]))
     return CheckResult(table, chk, False, f"unknown check type {t!r} (treated as failure)")
-
-
-def _next_day(iso_date: str) -> str:
-    try:
-        if iso_date == OPEN_END:
-            return OPEN_END
-        return (date.fromisoformat(iso_date) + timedelta(days=1)).isoformat()
-    except (ValueError, TypeError):
-        return iso_date
 
 
 # ---------------------------------------------------------------------------

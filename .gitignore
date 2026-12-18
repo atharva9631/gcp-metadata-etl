@@ -3,8 +3,11 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
 venv/
+*.egg
 
 # Runtime state written by staged DAG-task runs (regenerated on the fly)
 out/
@@ -14,3 +17,20 @@ out/
 .idea/
 .vscode/
 .DS_Store
+
+# IDE
+*.swp
+*.swo
+*~
+
+# macOS
+.AppleDouble
+.LSOverride
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Logs
+*.log
